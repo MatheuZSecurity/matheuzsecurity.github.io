@@ -10,50 +10,50 @@ ShowToc: true
 TocOpen: true
 UseHugoToc: true
 cover:
-  image: "https://i.imgur.com/OGmNt4g.png"
+  image: "https://i.imgur.com/XRgNMvW.png"
 ---
 
 ![imgur](https://i.imgur.com/0Tyj00A.gif)
 
-Standard EDR evasion is avoidance. Anonymous `mmap` instead of a file, direct syscalls to skip libc hooks, `memfd_create` so `fanotify` never sees a path. Stay out of what the EDR is watching.
+Traditional EDR evasion methods include using anonymous `mmap` rather than files; making direct syscalls so as to avoid libc interception; and using `memfd_create` so that `fanotify` never sees a filename. Avoid the scope of EDR scrutiny.
 
-BPF Map Poisoning does the opposite: walk into the EDR and rewrite its monitoring state directly.
+Map poisoning is used to change the scope of a sensor's observation by changing a sensor's map.
 
-Everything here was tested against Falco. The technique is possible in any eBPF-based sensor that stores monitoring state in BPF maps without `security_bpf_map` enforcement.
+I demonstrated this using Falco. It can be done on all eBPF based sensors where BPF maps are used to hold a sensor's state and there is no `security_bpf_map` enforcement in place.
 
-## How eBPF EDRs actually work
+## How eBPF EDRs work
 
-Tools like Falco and Tetragon share the same fundamental design: detection logic runs as eBPF programs inside the kernel. The attachment mechanism varies by tool. Elastic use kprobes or fentry hooks per syscall. Falco attaches to the raw `sys_enter`/`sys_exit` tracepoints, which fire for every syscall through a single hook. Regardless of the mechanism, every time a monitored event fires, the eBPF program runs inside the kernel, inspects the arguments, and decides whether to emit a security alert.
+Both Falco and Tetragon utilise eBPF to collect data from within the kernel. Sensors differ in their method of interception, Elastic uses technologies including kprobes and/or fentry, whereas Falco's new eBPF sensor utilises syscall tracepoints (such as `sys_enter` and `sys_exit`) for interception. Events are then filtered and output, with Falco assessing these in user space using a set of rules.
 
-eBPF programs are stateless: no persistent state across invocations without an external store. That store is BPF maps.
+State can be maintained between eBPF programme executions via BPF maps. Again, these exist in kernel space and facilitate communication between eBPF programmes and userspace.
 
-BPF maps live in kernel memory and are accessible from both sides. The eBPF program uses helpers like `bpf_map_lookup_elem` and `bpf_map_update_elem`. Userspace uses the `bpf(2)` syscall. That's how the kernel component and the userspace agent communicate.
+Map data can be read and updated by eBPF programmes using functions including `bpf_map_lookup_elem` and `bpf_map_update_elem`. Userspace programmes can also communicate with maps using the `bpf(2)` system call.
 
-A typical eBPF EDR maintains maps like these:
+Various data can be stored in BPF maps by an eBPF sensor, examples are shown below.
 
-| Map name | Type | Purpose |
+| Map name | Type | Description |
 |---|---|---|
-| `interesting_sys` | array[512] | Controls which syscalls are monitored. Index = syscall number, value = 1 (monitor) or 0 (skip) |
-| `trusted_pids` | hash | PIDs the EDR should not alert on |
-| `syscall_exit_ta` | prog_array | Tail call table that dispatches execution to per-syscall handler programs |
-| ring buffer | ringbuf | Kernel-to-userspace event delivery channel |
-| `capture_settings` | array | Runtime configuration flags |
+| `interesting_sys` | array[512] | Determines which syscalls are observed. Index: syscall number. Value: 1 (observe) or 0 (ignore). |
+| `trusted_pids` | hash | PIDs which the EDR should ignore. |
+| `syscall_exit_ta` | prog_array | Tail call map which directs execution to separate programs for each syscall. |
+| ring buffer | ringbuf | Medium for transferring events from the kernel to userspace. |
+| `capture_settings` | array | Runtime settings. |
 
-These aren't internal-only structures. They're created through the standard `bpf()` syscall and any process with `CAP_BPF` or `CAP_SYS_ADMIN` can open and write to them. That's just how the BPF API works.
+Whilst these are not restricted to internal usage only, they are generated using the standard `bpf()` syscall. Any process which has been granted `CAP_BPF` or `CAP_SYS_ADMIN` can also open and update these. This is how the BPF API functions.
 
-## The attack
+## Attack
 
-If the EDR's eBPF program checks an `interesting_sys` array before emitting an alert, and you zero out entries in that array for specific syscalls, the eBPF program will see `0` and return early without generating any event. The EDR keeps running. It still intercepts every syscall. It just silently skips the ones you zeroed in the map.
+Should the eBPF programme utilised by an EDR reference the `interesting_sys` array to decide whether to output an event, then updating this array so that relevant array elements are nullified will cause the eBPF programme to see 0s and exit early. No event will be output. However, the EDR continues to intercept all syscalls, but now silently ignores those syscalls whose relevant array elements have been nullified.
 
-If the EDR has a `trusted_pids` hash map, inserting your PID into it suppresses all alerts from your process regardless of what syscalls you make. Targeted, but depends on whether that map exists.
+If an EDR includes a `trusted_pids` hash map, adding your PID to this causes the EDR to ignore events from your process irrespective of the syscalls it makes. Although highly focussed, this is subject to the presence of a `trusted_pids` map.
 
-The more general approach is zeroing entries in `interesting_sys`. Every process on the system goes unmonitored for those syscalls as long as the entries stay zeroed. More powerful, but at the SIEM level a complete silence on `execve` events is going to look off if anyone has a baseline.
+Generally though, `interesting_sys` array element nullification is employed. All processes on a system will then be ignored for those syscalls for which array elements have been nullified. Although more potent, from a SIEM perspective, total non-emission of `execve` events is likely to arouse suspicion particularly if there is a baseline in place.
 
-We target `interesting_sys` with a save/blind/restore pass: read the current values, zero them, run the payload, write them back.
+We nullify elements in `interesting_sys` using a save, blind and restore sequence. Firstly, read the existing data; secondly, nullify the relevant elements; thirdly, execute our payload; and finally, re-apply the original data.
 
-## Recon: finding the map IDs
+## Reconnaissance: Determining map IDs
 
-Get the map IDs:
+Retrieve map IDs:
 
 ```bash
 sudo bpftool map list | grep -E "interesting_sys|syscall_exit_ta"
@@ -61,9 +61,9 @@ sudo bpftool map list | grep -E "interesting_sys|syscall_exit_ta"
 
 ![map recon output](/img/falco-bpf-poison/map-recon.png)
 
-`interesting_sys` is map **155**, `syscall_exit_ta` is map **153**. Those are the IDs we pass to the tool.
+As shown, `interesting_sys` is map **155** and `syscall_exit_ta` is map **153**. We supply these IDs to our tool.
 
-For a broader recon when you don't know the map names upfront:
+Should you not already know map names, wider reconnaissance can be performed:
 
 ```bash
 sudo bpftool map list -j | python3 -c "
@@ -76,9 +76,9 @@ for m in json.load(sys.stdin):
 "
 ```
 
-A hash map with `bytes_key=4` and `bytes_value=1` is likely a PID allowlist. An array with `max_entries=512` and `bytes_value=1` is a per-syscall flag table like `interesting_sys`.
+Hash maps with these properties are likely to represent a list of permitted PIDs. Arrays with a max entry count of 512 and `bytes_value` of 1 are typically used for syscall flags (for example `interesting_sys`).
 
-Programs and their map references:
+Programme and map references:
 
 ```bash
 sudo bpftool prog list
@@ -87,7 +87,7 @@ sudo bpftool prog show id <prog_id>
 # Output includes: map_ids 153 155 156 ...
 ```
 
-Dump `interesting_sys` before touching it:
+Prior to updating `interesting_sys`:
 
 ```bash
 sudo bpftool map dump id 155 | head -20
@@ -99,42 +99,44 @@ sudo bpftool map dump id 155 | head -20
 # value: 01          <- syscall 59 (execve) monitored
 ```
 
-Every entry with value `01` is an active monitoring rule. Zero it and Falco goes blind for that syscall.
+All elements with a value of `01` are currently observed. Nullifying these causes Falco to become blind to those syscalls.
 
-## Falco working normally
+## Normal Falco operation
 
-Open `/etc/shadow` and watch the alert come in:
+During my baseline testing, Falco issued an alert when the test process accessed `/etc/shadow`.
 
-![Falco detecting /etc/shadow access with timestamp](/img/falco-bpf-poison/falco-detecting-normal.png)
+![Falco detects /etc/shadow access](/img/falco-bpf-poison/falco-detecting-normal.png)
 
-Left terminal: `cat /etc/shadow` at `16:46:12`. Right terminal: Falco fires `Sensitive file opened for reading` at `16:46:12`.
+On the left-hand terminal, `cat /etc/shadow` is executed at `16:46:12`. Simultaneously, the right-hand terminal displays the `Sensitive file opened for reading` alert from Falco.
 
-![Full Falco alert log entry](/img/falco-bpf-poison/falco-alert-detail.png)
+![Full detail of Falco alert](/img/falco-bpf-poison/falco-alert-detail.png)
 
-`file=/etc/shadow`, `process=cat`, `user_uid=0`, `evt_type=openat`. Now we kill it.
+This highlights that `file=/etc/shadow`, `process=cat`, `user_uid=0` and `evt_type=openat`.
 
-## Syscall suppression with restore: falco_blind.c
+## Suppressing syscalls: falco_blind.c
 
-`interesting_sys` is a 512-entry array where each index is a syscall number and each value is either `1` (Falco monitors this syscall) or `0` (Falco skips it entirely). When Falco's eBPF program fires on a syscall entry, the first thing it does is look up `interesting_sys[syscall_nr]`. If it gets `0`, it returns immediately without generating any event. The rest of the hook logic, the rule matching, the ring buffer write, none of it runs.
+Each element in the 512-element `interesting_sys` array represents a particular syscall. A value of `1` means that Falco will observe the associated syscall; `0` means that it will ignore it.
 
-Zero the entries for the syscalls your payload uses and Falco produces nothing for the duration.
+Falco's eBPF code will check the value of `interesting_sys[syscall_nr]` on intercepting a syscall. If this proves to be `0`, then the code will terminate immediately and no event will be generated. Further hooking, analysis and data logging will not happen.
 
-Permanently zeroing them works but if anyone's watching event volume, `execve` going silent is a tell. Save the originals, zero the entries, run the payload, restore. Short gap in the timeline instead of a sustained hole.
+By zeroing out entries within `interesting_sys` that relate to your payload's syscalls, you effectively hide these syscalls from Falco.
 
-The syscalls we target:
+Whilst this does work, if you are analysing event numbers then the absence of `execve` events will clearly be noticeable. So it is preferable to back up the original data, zero out the appropriate entries and run the payload. Finally, restore the backed up data. There will then only be a short gap in event generation compared to a long period of inactivity.
 
-| Nr | Syscall | Why |
+Syscalls to be suppressed:
+
+| Nr | Syscall | Reason |
 |---|---|---|
-| 59 | execve | process execution |
-| 322 | execveat | execve variant (fd-relative) |
-| 257 | openat | file opens, including /etc/shadow |
-| 2 | open | older open() variant |
-| 42 | connect | outbound network connections |
-| 41 | socket | socket creation |
-| 0 | read | file reads |
-| 1 | write | file writes |
+| 59 | execve | Execution of a process |
+| 322 | execveat | Variation of execve which is relative to a file descriptor |
+| 257 | openat | Opening files (including /etc/shadow) |
+| 2 | open | Older variation of open() |
+| 42 | connect | Establishing outgoing network connections |
+| 41 | socket | Creating a socket |
+| 0 | read | Reading from a file |
+| 1 | write | Writing to a file |
 
-The tool takes two map IDs as arguments: `interesting_sys` and `syscall_exit_ta`. It opens both file descriptors at startup to fail early if either ID is wrong, but only reads and writes to `interesting_sys`. The `syscall_exit_ta` check is a sanity guard: if you can open it, you have the right Falco instance and the right privilege level.
+The tool accepts two map IDs, for `interesting_sys` and `syscall_exit_ta`, and on initialisation opens file descriptors for both; if either ID is incorrect, an error is returned at this point. Only `interesting_sys` is then written to, as the `syscall_exit_ta` verification serves as a basic validation step, if this can be opened, then the correct instance of Falco and appropriate privilege level is in use.
 
 ```c
 #define _GNU_SOURCE
@@ -222,54 +224,56 @@ int main(int argc, char *argv[]) {
 }
 ```
 
-The only map we write to is `interesting_sys`. Falco's eBPF program checks that flag before anything else, so zeroing the entry is enough to short-circuit the entire detection path for that syscall.
+Only `interesting_sys` is modified, and as this is the first thing that Falco's eBPF programme assesses, nullifying an element is sufficient to effectively disable the whole detection mechanism for that syscall.
 
 ```bash
 gcc -O2 -o falco_blind falco_blind.c
 sudo ./falco_blind 155 153
 ```
 
-## The gap in Falco's timeline
+## Falco's event flow interruption
 
-Left: the payload running at `17:04:02`. `/etc/shadow` fully exposed, `uid=0(root)`, `whoami` returning `root`, restore completing cleanly. Right: Falco's log shows alerts at `16:46:12`, `16:58:19`, `17:01:06`... then nothing at `17:04`. Complete silence.
+On the left, our payload executes at `17:04:02` with full exposure of `/etc/shadow`, the user here has `uid=0` (root) and `whoami` confirms this, with restoration successfully completed. On the right, Falco's logs indicate alerts were issued at `16:46:12`, `16:58:19` and `17:01:06` etc, however at `17:04` there is total silence.
 
-![falco_blind running, /etc/shadow exposed, no alert in Falco](/img/falco-bpf-poison/blind-no-alert.png)
+![falco_blind executing, /etc/shadow fully exposed. No Falco alert.](/img/falco-bpf-poison/blind-no-alert.png)
 
-Falco is still running, eBPF program still attached, still intercepting every syscall. Just not generating anything.
+Although Falco and its eBPF programme remained operational, expected alerts were no longer issued.
 
-After restore, `cat /etc/shadow` at `17:05:53`:
+Post-restoration, `cat /etc/shadow` is executed at `17:05:53`:
 
-![Falco detecting again after restore](/img/falco-bpf-poison/falco-restored.png)
+![Falco resumes detection post-restoration](/img/falco-bpf-poison/falco-restored.png)
 
-Alert at `17:05:53`. Writes restored, Falco back, no restart required.
+Falco issued a further alert at `17:05:53` having restored the map data. Throughout the test, Falco continued to operate.
 
-## Why this works
+## Why this is effective
 
-`bpf(BPF_MAP_UPDATE_ELEM)` is the standard, documented way to write to a BPF map from userspace. This is the exact same call the Falco agent uses to configure the tool at runtime.
+Writing to BPF maps from userspace is typically and officially achieved using `bpf(BPF_MAP_UPDATE_ELEM)`, which is precisely how the Falco agent updates the tool's settings in real-time.
 
-Falco's eBPF program has no way to distinguish a legitimate write from an attacker zeroing its monitoring rules. Both go through `BPF_MAP_UPDATE_ELEM` with the same permissions. No signature, no per-map ownership check, nothing in the kernel API that differentiates one caller from the other.
+As mentioned previously, there is no mechanism by which Falco's eBPF programme can recognise the difference between a genuine update and an attacker's modification of Falco's observation settings.
 
-The attacker and the EDR's own agent are indistinguishable at the `bpf(2)` level.
+Both updates utilise the same function `BPF_MAP_UPDATE_ELEM` and both necessitate the same permissions, with no authentication or map ownership checking performed within the kernel API.
 
-## Privilege requirement
+Within `bpf`, an attacker and an EDR agent are equivalent.
 
-This requires `CAP_BPF` or `CAP_SYS_ADMIN`. The `BPF_MAP_GET_FD_BY_ID` command is a privileged operation unconditionally. The `kernel.unprivileged_bpf_disabled` sysctl controls `BPF_PROG_LOAD` and socket filters, not map management. You need a privileged context regardless: root shell, a process with elevated capabilities, or a prior privesc.
+## Privilege
 
-This was tested against Falco running with `engine.kind=modern_ebpf` (`falco-modern-bpf.service`), which is the default on modern kernels with BTF support.
+`CAP_BPF` or `CAP_SYS_ADMIN` privileges are required, as the `BPF_MAP_GET_FD_BY_ID` command is unconditionally privileged; the sysctl variable `kernel.unprivileged_bpf_disabled` affects `BPF_PROG_LOAD` and socket filters, but not map handling. Some sort of privilege is therefore needed, for example a root shell, a process with more privileges or past privesc.
 
-If you already have root on a box running Falco, this lets you move laterally, dump credentials, or install persistence without generating the alerts that would normally follow.
+I used the modern eBPF driver for Falco, configured using `engine.kind=modern_ebpf` and running as the `falco-modern-bpf.service`, which uses kernel BTF.
 
-## The `security_bpf_map` LSM hook
+Whilst you may have root access on a host where Falco has been deployed, you can then perform lateral movement, steal credentials and/or add persistence, without falling foul of normal alerts.
 
-The kernel provides a hook that closes this completely: `security_bpf_map`. When a process calls `bpf(BPF_MAP_UPDATE_ELEM)` on a specific map, the kernel invokes `security_bpf_map(map, fmode)` before granting access. An LSM module or BPF LSM program can enforce that only the Falco agent process is allowed to write to Falco's maps. Any other caller gets `-EPERM`.
+## security_bpf_map LSM hook
 
-Check if any LSM BPF programs are loaded before attempting the write:
+The kernel provides a hook which entirely prevents this attack. Called `security_bpf_map`, this is executed by the kernel prior to allowing access to a particular map when a process issues a `bpf(BPF_MAP_UPDATE_ELEM)` call. An LSM or BPF LSM programme can then be used to ensure that only the Falco agent process is permitted to update Falco's maps. All other processes receive the `-EPERM` response.
+
+Ensure there are no LSM BPF programs loaded before updating a map:
 
 ```bash
 sudo bpftool prog list | grep lsm
 ```
 
-And verify directly whether the write goes through:
+Manually check the update has been applied:
 
 ```bash
 sudo bpftool map update id 155 key hex 3b 00 00 00 value hex 00
@@ -277,20 +281,24 @@ sudo bpftool map update id 155 key hex 3b 00 00 00 value hex 00
 # No error = maps are open, technique works
 ```
 
-Most Falco deployments don't enforce this by default, but check before assuming.
+Whilst Falco does not typically enforce such a high degree of security by default, it is still advisable to do so.
 
-## Forensic trace
+## Forensics
 
-The `BPF_MAP_UPDATE_ELEM` call is auditable via `auditd`:
+An `auditd` rule can be configured to capture data on `bpf()` (including `BPF_MAP_UPDATE_ELEM`) related syscalls:
 
 ```bash
 auditctl -a always,exit -F arch=b64 -S bpf -k bpf_map_write
 ausearch -k bpf_map_write
 ```
 
-The audit record contains the calling process PID and UID and the `bpf()` syscall number, but not the specific map ID being written to. Correlating it with map ownership requires a separate step.
+`audit.log` will provide details of both the PID and UID of the process making the `bpf()` syscall along with the relevant syscall number, though further investigation is then necessary to identify which map was modified and its owner.
 
-The other signal is the event gap. If your SIEM has a baseline for how many `execve` or `openat` events Falco produces per minute, a window of silence on those event types is worth investigating even if no individual alert fired.
+Disruption to event flow is also typically indicative of a security incident. Assuming that your SIEM has an understanding of the baseline frequency (for example, per minute) at which your Falco instance produces `execve` or `openat` events, then a notable decrease in this number should be investigated even if no alert is raised.
+
+---[ Rootkit Researchers ] --
+
+https://discord.gg/66N5ZQppU7
 
 ## References
 
